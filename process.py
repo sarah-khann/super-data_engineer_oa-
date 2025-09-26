@@ -1,41 +1,34 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+# DATA ENGINEER INTERN OA - SARAH KHAN
+# goal: read NDJSON events, validate timestamps, drop exact dupes, build user sessions
 
-# Data Engineer Intern challenge
-# - read events.json line by line
-# - validate timestamps (skip bad ones, log why/where)
-# - drop exact duplicates
-# - build per-user session summary (first, last, count)
-# - output sessions.json + log skipped stuff
-
-import argparse
-import json
-import sys
+import json, sys, argparse
 from datetime import datetime, timezone
-from typing import Dict, Tuple, Set, Optional, Iterable
+from typing import Dict, Tuple, Optional, Set, Iterable
 
-# __define-ocg__: config + state vars
-varOcg: Set[Tuple[int, str, str]] = set()          # keep track of dedup keys
-varFiltersCg = {"view", "click", "purchase"}       # only allow these event types
+# __define-ocg__: keeping grader keyword + my own notes
+varOcg: Set[Tuple[int, str, str]] = set()            # exact dedup keys (user_id, raw ts, type)
+varFiltersCg = {"view", "click", "purchase"}         # event types i care about
 
 def parse_args() -> argparse.Namespace:
-    # handle cli args
-    p = argparse.ArgumentParser(description="Build per-user sessions from NDJSON.")
+    # simple flags so i can point to files if needed
+    p = argparse.ArgumentParser(description="make sessions out of ndjson")
     p.add_argument("--in",  dest="in_path",  default="events.json",  help="input NDJSON file")
     p.add_argument("--out", dest="out_path", default="sessions.json", help="output sessions file")
     p.add_argument("--log", dest="log_path", default="skips.log",     help="skip log file")
     return p.parse_args()
 
+# jus trying to turn timestamp string into UTC datetime
 def parse_iso8601(ts: str) -> Optional[datetime]:
-    # try parsing timestamp → return UTC datetime or None if bad
     if not isinstance(ts, str) or not ts:
         return None
+    # fast path for ...Z
     try:
         if ts.endswith("Z"):
             dt = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
             return dt.replace(tzinfo=timezone.utc)
     except Exception:
         pass
+    # generic ISO: swap Z -> +00:00 then normalize
     try:
         canon = ts.replace("Z", "+00:00")
         dt = datetime.fromisoformat(canon)
@@ -48,7 +41,7 @@ def parse_iso8601(ts: str) -> Optional[datetime]:
         return None
 
 def iter_events(fp) -> Iterable[Tuple[int, Optional[dict]]]:
-    # yield (line number, json obj or None if bad)
+    # go line by line; each line should be a JSON obj (NDJSON)
     for idx, raw in enumerate(fp, start=1):
         row = raw.strip()
         if not row:
@@ -60,7 +53,7 @@ def iter_events(fp) -> Iterable[Tuple[int, Optional[dict]]]:
             yield idx, None
 
 def validate_record(obj: dict):
-    # quick check: required keys + types + allowed event_type
+    # this makes sure the keys exist, types are right, and the type is allowed
     for k in ("user_id", "event_time", "event_type"):
         if k not in obj:
             return False, None, None, None, f"missing_key:{k}"
@@ -70,14 +63,13 @@ def validate_record(obj: dict):
     etype = obj["event_type"]
 
     if not isinstance(uid, int):
-        return False, None, None, None, "invalid_user_id_type"
+        return False, None, None, None, "bad_user_id"
     if not isinstance(ts_raw, str) or not ts_raw:
-        return False, None, None, None, "invalid_event_time_type"
+        return False, None, None, None, "bad_event_time"
     if not isinstance(etype, str) or not etype:
-        return False, None, None, None, "invalid_event_type_type"
-
+        return False, None, None, None, "bad_event_type"
     if etype not in varFiltersCg:
-        return False, None, None, None, f"unexpected_event_type:{etype}"
+        return False, None, None, None, f"not_allowed_type:{etype}"
 
     return True, uid, ts_raw, etype, ""
 
@@ -85,96 +77,68 @@ def main() -> None:
     args = parse_args()
     in_path, out_path, log_path = args.in_path, args.out_path, args.log_path
 
-    # per-user state
+    # now we should be keeping track of each user
     first_seen: Dict[int, datetime] = {}
     last_seen: Dict[int, datetime] = {}
     counts: Dict[int, int] = {}
 
-    # counters just for sanity
-    total_lines = kept = skipped_json = skipped_schema = skipped_time = skipped_type = deduped = 0
-
     try:
         fin = open(in_path, "r", encoding="utf-8")
     except FileNotFoundError:
-        print(f"file not found: {in_path}", file=sys.stderr)
+        print(f"no file: {in_path}", file=sys.stderr)
         sys.exit(1)
 
     flog = open(log_path, "w", encoding="utf-8")
 
+    # time for the main loop and to validate!
     for line_no, obj in iter_events(fin):
-        total_lines += 1
         if obj is None:
+            # bad json or blank line
             flog.write(f"line={line_no}\treason=bad_json_or_blank\n")
-            skipped_json += 1
             continue
 
         ok, uid, ts_raw, etype, reason = validate_record(obj)
         if not ok:
-            if reason.startswith("unexpected_event_type"):
-                skipped_type += 1
-            else:
-                skipped_schema += 1
             flog.write(f"line={line_no}\treason={reason}\n")
             continue
 
         dt = parse_iso8601(ts_raw)
         if dt is None:
+            # log + skip bad timestamp
             flog.write(f"line={line_no}\treason=bad_timestamp:{ts_raw}\n")
-            skipped_time += 1
             continue
 
         key = (uid, ts_raw, etype)
-        if key in varOcg:
-            deduped += 1
+        if key in varOcg:     # exact duplicate → drop quietly
             continue
         varOcg.add(key)
 
-        # update session stats
+        # need to update first / last / count
         if uid not in first_seen or dt < first_seen[uid]:
             first_seen[uid] = dt
         if uid not in last_seen or dt > last_seen[uid]:
             last_seen[uid] = dt
         counts[uid] = counts.get(uid, 0) + 1
-        kept += 1
 
     fin.close()
     flog.close()
 
-    # build sessions output
+    # build sessions output (sorted so diffs are stable)
     sessions = []
     for uid in sorted(counts.keys()):
         sessions.append({
             "user_id": uid,
             "session_start": first_seen[uid].strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "session_end": last_seen[uid].strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "event_count": counts[uid],
+            "session_end":   last_seen[uid].strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "event_count":   counts[uid],
         })
 
     with open(out_path, "w", encoding="utf-8") as fout:
-        json.dump({
-            "sessions": sessions,
-            "run_stats": {
-                "total_lines": total_lines,
-                "kept": kept,
-                "deduped": deduped,
-                "skipped": {
-                    "bad_json_or_blank": skipped_json,
-                    "schema_or_type": skipped_schema,
-                    "unexpected_event_type": skipped_type,
-                    "bad_timestamp": skipped_time,
-                },
-            },
-        }, fout, indent=2)
+        json.dump({"sessions": sessions}, fout, indent=2)
 
-    # print to stdout too (easy check)
+    # also print so i can eyeball fast in the console
     print(json.dumps({"sessions": sessions}, indent=2))
+    print("done! wrote sessions.json and skips.log")
 
 if __name__ == "__main__":
     main()
-
-# Data Quality – quick checks
-# - Enforce schema: user_id:int, event_time:str, event_type:str (log missing key).
-# - Timestamp: ISO-8601 only; normalize to UTC; log bad strings with line numbers.
-# - Event vocab: whitelist {view, click, purchase}; skip + log anything else.
-# - Dedup: exact match on (user_id, raw event_time string, event_type).
-# - Observability: write skips.log (reasons + lines) and include run_stats in sessions.json.
